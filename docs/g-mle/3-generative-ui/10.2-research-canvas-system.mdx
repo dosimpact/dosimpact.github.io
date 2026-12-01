@@ -1,0 +1,62 @@
+---
+title: 리서치 캔버스 시스템
+sidebar_position: 10.2
+description: Reason Hwang의 캔버스 배치, OpenUI 상태 바인딩, 편집과 저장 흐름.
+---
+
+import { LayoutDemo, BindingDemo, EditFlowDemo } from '@site/src/components/ResearchCanvasDemos';
+
+Reason Hwang에는 두 가지 캔버스가 있다. **리서치 캔버스**(`/research-canvas`, 기존 `/desk`)는 질문으로 분석 문서를 만들고 그 안의 차트·표·해설을 편집하는 화면이다. **기술적 분석 채팅의 고정 캔버스**는 답변에서 가져온 패널을 대화 옆에 배치하는 화면이다. 같은 차트 컴포넌트를 쓰더라도 배치와 상태를 소유하는 단위가 다르다.
+
+## Grafana 방식이 적용된 범위
+
+| 구현 | 배치 단위 | 상태를 저장하는 곳 |
+| --- | --- | --- |
+| 기술적 분석의 `PinnedCanvas` | `react-grid-layout`의 24열 그리드. 패널별 `x/y/w/h`와 고정 여부를 저장한다. | 대화별 패널 배열을 브라우저 `localStorage`에 저장한다. |
+| 리서치 캔버스 | 새 문서는 OpenUI 프로그램의 블록 트리로 배치한다. 블록을 앞·뒤로 옮기거나 부모 아래에 넣을 수 있다. 이전 형식으로 구성된 화면은 좌표 기반 배치와 크기 조절도 지원한다. | 편집 가능한 작업본은 브라우저 `localStorage`에, 발행본은 서버 SQLite에 저장한다. |
+| 참조 프로젝트 `6-b-4-grafana-grid-system` | Grafana 방식 24열 그리드와 탭별 패널 배치를 지원한다. | 서버 대시보드 상태를 기준으로 Zustand가 화면 상태를 반영한다. UI와 에이전트는 같은 서버 명령 처리기를 사용하고 revision으로 변경 충돌을 확인한다. |
+
+기술적 분석 캔버스에서 드래그·크기 조절을 끝내면 그리드 좌표를 저장한다. 고정 패널은 제자리를 유지하고, 목표 위치와 겹치는 이동 가능 패널은 아래로 밀린다. 캔버스 너비가 600px 미만이면 한 열로 표시하고 기존 데스크톱 좌표를 보존한다. 같은 답변 요소를 다시 추가하면 새 패널 ID를 받으므로 조회 조건과 배치를 따로 바꿀 수 있다. 후속 질문에 인용할 때는 원래 요소의 ID를 사용한다. [Grafana Canvas 공식 문서](https://grafana.com/docs/grafana/latest/visualizations/panels-visualizations/visualizations/canvas/)
+
+<LayoutDemo />
+
+## 리서치 캔버스 문서와 상태
+
+| 상태 | 소유자 | 예 |
+| --- | --- | --- |
+| 화면 조작 상태 | 페이지와 그리드의 React 상태 | 질문 입력, 블록 선택, 드래그 중 위치, 실행 표시 |
+| 캔버스 작업본 | `ResearchCanvas` 문서 | OpenUI `program`, 블록 ID·부모 ID·고정 여부, 연결 종목, 대화와 LangGraph 스레드 ID |
+| 컨트롤과 조회 | 캔버스당 하나의 OpenUI Renderer | `$ticker`, 조회 기간, Query 실행 결과 |
+| 실행과 편집 이력 | 페이지의 React ref | 취소 시그널, 최신 문서 참조, Undo/Redo 스냅샷 |
+| 공유 발행본 | Host 공유 API와 SQLite | 발행 시점의 프로그램, 배치, 컨트롤 값과 표시 데이터 |
+
+작업본을 열면 문서의 `state`를 Renderer의 `initialState`로 전달한다. 예를 들어 주가·RSI·거래량이 같은 `$ticker`와 가격 Query를 참조할 수 있다. 종목을 바꾸면 관련 조회가 바뀌고, Renderer가 `onStateUpdate`로 넘긴 컨트롤 값은 문서에 저장된다. 작업 중 실제 조회 결과는 메모리에서 관리하며, 공유할 때 현재 조건에 해당하는 결과를 발행본에 담는다.
+
+<BindingDemo />
+
+## 편집과 에이전트 패치
+
+```text
+블록 드롭 → moveCanvasBlock → apply → persist
+컨트롤 변경 → Renderer.onStateUpdate → recordCanvasState → persist
+자연어 질문 → LangGraph 실행 → OpenUI 패치 검증·병합 → apply → persist
+```
+
+- **블록 이동.** `moveCanvasBlock`은 대상의 앞·뒤 또는 내부에 블록 선언을 옮긴다. 고정된 블록의 이동과 부모를 자신의 자손 안으로 옮기는 동작을 막는다. `apply`는 변경 전 스냅샷을 Undo에 추가하고 `persist`는 화면 상태와 브라우저 저장본을 갱신한다.
+- **에이전트 실행.** 프런트엔드는 현재 프로그램, 선택 블록, 관련 조회 근거와 최근 대화를 LangGraph에 보낸다. 새 구성의 유효한 패치는 실행 중 미리보기에 표시한다. 선택 블록 편집은 요청 범위와 패치가 일치하는지 확인하고, 정상 완료 시 전체 변경을 한 번에 적용한다.
+- **저장과 공유.** `?id=`는 현재 브라우저의 작업본을 연다. `?share=`는 공유 API에서 발행본을 읽는다. 공유본은 조회 결과를 발행 시점 값으로 표시하고, 가져오기를 하면 새 ID를 가진 작업본이 생긴다. 새로고침 후 작업본과 대화는 복원되며, 실행 중 미리보기와 Undo/Redo 이력은 페이지 메모리에 있다.
+
+<EditFlowDemo />
+
+## 구현 파일
+
+아래 경로는 Reason Hwang 워크스페이스 기준이다.
+
+| 확인할 내용 | 파일 |
+| --- | --- |
+| 작업본, 실행, Undo/Redo, 공유 | `1-fe-host/src/_pages/research-canvas/ui/ResearchCanvasPage.tsx` |
+| 블록 이동, 프로그램 변환, 상태 초기화 | `1-fe-host/src/_pages/research-canvas/model/canvas-program.ts` |
+| 드롭 처리와 OpenUI Renderer 연결 | `1-fe-host/src/_pages/research-canvas/ui/ResearchCanvasGrid.tsx` |
+| 기술적 분석 그리드와 좌표 저장 | `1-fe-host/src/_pages/chat/ui/canvas/PinnedCanvas.tsx`, `1-fe-host/src/_pages/chat/model/pinnedCanvas.ts` |
+
+일반적인 CanvasCommand와 그리드 설계 예제는 [Dynamic Canvas System](./10.1-canvas-system.md)에서 확인할 수 있다.
